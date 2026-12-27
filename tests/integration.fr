@@ -1,0 +1,15 @@
+use cab::{CabCompression, CabWriter};
+
+#[test]
+fn integration_cab_multi_block_mszip() {
+    let mut w = CabWriter::new(CabCompression::MsZip);
+    w.add_file("part1.bin", b"compressible data ".repeat(3000))
+        .unwrap();
+    w.add_file("part2.txt", b"tail".to_vec()).unwrap();
+
+    let bytes = w.finish().unwrap();
+    assert_eq!(&bytes[0..4], b"MSCF");
+    let declared = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    assert_eq!(declared, bytes.len());
+    assert_eq!(u16::from_le_bytes([bytes[28], bytes[29]]), 2);
+}

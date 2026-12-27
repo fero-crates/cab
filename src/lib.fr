@@ -1,0 +1,230 @@
+//! Pure-Fero Microsoft Cabinet (`.cab`) archive writer supporting Store and MSZIP (DEFLATE)
+//! compression.
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use cab::{CabCompression, CabWriter};
+//!
+//! let mut w = CabWriter::new(CabCompression::MsZip);
+//! w.add_file("app.exe", b"hello cabinet".to_vec()).unwrap();
+//! let bytes = w.finish().unwrap();
+//! assert_eq!(&bytes[0..4], b"MSCF");
+//! ```
+
+#![deny(missing_docs)]
+
+use std::io::Write;
+
+use compress::{Compression, write::DeflateEncoder};
+use errors::Error;
+
+const CAB_MAGIC: &[u8] = b"MSCF";
+const CAB_BLOCK_SIZE: usize = 32_768;
+const COMP_NONE: u16 = 0x0000;
+const COMP_MSZIP: u16 = 0x0001;
+
+/// Error returned while building a Microsoft Cabinet archive.
+#[derive(Debug, Error)]
+pub enum CabError {
+    /// Underlying I/O or compression error.
+    #[error("I/O error: {0}")]
+    Io(
+        #[from]
+        std::io::Error,
+    ),
+    /// Invalid filename or archive parameter.
+    #[error("CAB format error: {0}")]
+    Format(String),
+}
+
+/// Result alias for CAB operations.
+pub type Result<T> = std::result::Result<T, CabError>;
+
+/// Compression mode for a Microsoft Cabinet archive.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CabCompression {
+    /// Uncompressed storage (`typeCompress = 0`).
+    None,
+    /// MSZIP compression (`"CK"` + raw DEFLATE per 32 KiB block, `typeCompress = 1`).
+    MsZip,
+}
+
+/// Pure-Fero Microsoft Cabinet (`.cab`) archive builder.
+pub struct CabWriter {
+    compression: CabCompression,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+impl CabWriter {
+    /// Creates a new CAB writer using the specified compression mode.
+    pub fn new(compression: CabCompression) -> CabWriter {
+        CabWriter {
+            compression,
+            files: Vec::new(),
+        }
+    }
+
+    /// Appends a file entry to the CAB folder.
+    pub fn add_file(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
+        if name.is_empty() || name.contains('\0') {
+            return Err(CabError::Format(
+                "CAB filename must be non-empty and contain no NUL bytes".to_string(),
+            ));
+        }
+        self.files.push((name.to_string(), data));
+        Ok(())
+    }
+
+    /// Serializes the Cabinet archive into a byte vector.
+    pub fn finish(self) -> Result<Vec<u8>> {
+        let mut raw_stream: Vec<u8> = Vec::new();
+        let mut file_offsets: Vec<u32> = Vec::with_capacity(self.files.len());
+        for (_, data) in &self.files {
+            file_offsets.push(raw_stream.len() as u32);
+            raw_stream.extend_from_slice(data);
+        }
+
+        let mut cfdata_blocks: Vec<(u16, Vec<u8>)> = Vec::new();
+        let comp_type = match self.compression {
+            CabCompression::None => COMP_NONE,
+            CabCompression::MsZip => COMP_MSZIP,
+        };
+
+        if raw_stream.is_empty() {
+            if !self.files.is_empty() {
+                let payload = match self.compression {
+                    CabCompression::None => Vec::new(),
+                    CabCompression::MsZip => mszip_block(&[])?,
+                };
+                cfdata_blocks.push((0, payload));
+            }
+        } else {
+            let mut pos = 0usize;
+            while pos < raw_stream.len() {
+                let end = (pos + CAB_BLOCK_SIZE).min(raw_stream.len());
+                let chunk = &raw_stream[pos..end];
+                let payload = match self.compression {
+                    CabCompression::None => chunk.to_vec(),
+                    CabCompression::MsZip => mszip_block(chunk)?,
+                };
+                cfdata_blocks.push((chunk.len() as u16, payload));
+                pos = end;
+            }
+        }
+
+        let mut cffiles = Vec::new();
+        for (idx, (name, data)) in self.files.iter().enumerate() {
+            cffiles.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cffiles.extend_from_slice(&file_offsets[idx].to_le_bytes());
+            cffiles.extend_from_slice(&0u16.to_le_bytes());
+            let dos_date: u16 = ((2026 - 1980) << 9) | (1 << 5) | 1;
+            cffiles.extend_from_slice(&dos_date.to_le_bytes());
+            cffiles.extend_from_slice(&0u16.to_le_bytes());
+            cffiles.extend_from_slice(&0x0020u16.to_le_bytes());
+            cffiles.extend_from_slice(name.as_bytes());
+            cffiles.push(0);
+        }
+
+        let mut cfdata_bytes = Vec::new();
+        for (uncomp_len, payload) in &cfdata_blocks {
+            let comp_len = payload.len() as u16;
+            let mut hdr_tail = [0u8; 4];
+            hdr_tail[0..2].copy_from_slice(&comp_len.to_le_bytes());
+            hdr_tail[2..4].copy_from_slice(&uncomp_len.to_le_bytes());
+            let csum = CabWriter::checksum(payload, CabWriter::checksum(&hdr_tail, 0));
+            cfdata_bytes.extend_from_slice(&csum.to_le_bytes());
+            cfdata_bytes.extend_from_slice(&hdr_tail);
+            cfdata_bytes.extend_from_slice(payload);
+        }
+
+        let coff_files: u32 = 36 + 8;
+        let coff_cab_start: u32 = coff_files + (cffiles.len() as u32);
+        let total_size: u32 = coff_cab_start + (cfdata_bytes.len() as u32);
+
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(CAB_MAGIC);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&coff_files.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(3);
+        out.push(1);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(self.files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+
+        out.extend_from_slice(&coff_cab_start.to_le_bytes());
+        out.extend_from_slice(&(cfdata_blocks.len() as u16).to_le_bytes());
+        out.extend_from_slice(&comp_type.to_le_bytes());
+
+        out.extend_from_slice(&cffiles);
+        out.extend_from_slice(&cfdata_bytes);
+        Ok(out)
+    }
+    /// Computes the Microsoft Cabinet 32-bit `CSUM` checksum over `data` seeded with `seed`.
+    pub fn checksum(data: &[u8], mut seed: u32) -> u32 {
+        let mut i = 0usize;
+        while i + 4 <= data.len() {
+            let word = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+            seed ^= word;
+            i += 4;
+        }
+        let rem = data.len() - i;
+        if rem > 0 {
+            let mut tail = 0u32;
+            if rem == 3 {
+                tail =
+                    ((data[i] as u32) << 16) | ((data[i + 1] as u32) << 8) | (data[i + 2] as u32);
+            } else if rem == 2 {
+                tail = ((data[i] as u32) << 8) | (data[i + 1] as u32);
+            } else if rem == 1 {
+                tail = data[i] as u32;
+            }
+            seed ^= tail;
+        }
+        seed
+    }
+}
+
+fn mszip_block(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(raw)?;
+    let deflated = enc.finish()?;
+    let body = if deflated.len() + 2 <= 32_768 + 12 {
+        deflated
+    } else {
+        let mut stored = DeflateEncoder::new(Vec::new(), Compression::none());
+        stored.write_all(raw)?;
+        stored.finish()?
+    };
+    let mut block = Vec::with_capacity(2 + body.len());
+    block.extend_from_slice(b"CK");
+    block.extend_from_slice(&body);
+    Ok(block)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_valid_mszip_and_stored_cab() {
+        let mut w = CabWriter::new(CabCompression::MsZip);
+        w.add_file("a.txt", b"hello world ".repeat(100)).unwrap();
+        let bytes = w.finish().unwrap();
+        assert_eq!(&bytes[0..4], b"MSCF");
+        assert_eq!(
+            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize,
+            bytes.len()
+        );
+
+        let mut ws = CabWriter::new(CabCompression::None);
+        ws.add_file("b.bin", vec![1, 2, 3, 4, 5]).unwrap();
+        let sbytes = ws.finish().unwrap();
+        assert_eq!(&sbytes[0..4], b"MSCF");
+    }
+}

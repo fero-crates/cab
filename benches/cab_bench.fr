@@ -1,0 +1,15 @@
+use std::bench::{Bencher, black_box};
+
+use cab::{CabCompression, CabWriter};
+
+#[bench]
+fn cab_mszip_32k(b: &mut Bencher) {
+    let payload = b"microsoft cabinet compression benchmark payload\n".repeat(700);
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        let mut w = CabWriter::new(CabCompression::MsZip);
+        w.add_file("app.bin", black_box(payload.clone())).unwrap();
+        let raw = w.finish().unwrap();
+        black_box(raw.len())
+    });
+}
