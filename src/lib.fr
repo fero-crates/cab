@@ -65,11 +65,11 @@ impl CabWriter {
         }
     }
 
-    /// Appends a file entry to the CAB folder.
+    /// Appends a file entry to the CAB folder. All files together can have just under 2 GiB.
     pub fn add_file(&mut self, name: &str, data: Vec<u8>) -> Result<()> {
-        if name.is_empty() || name.contains('\0') {
+        if name.is_empty() || name.contains('\0') || name.len() > 255 {
             return Err(CabError::Format(
-                "CAB filename must be non-empty and contain no NUL bytes".to_string(),
+                "CAB filename must have 1 to 255 bytes and no NUL".to_string(),
             ));
         }
         self.files.push((name.to_string(), data));
@@ -78,6 +78,10 @@ impl CabWriter {
 
     /// Serializes the Cabinet archive into a byte vector.
     pub fn finish(self) -> Result<Vec<u8>> {
+        // One folder has room for 65535 blocks.
+        let raw_len: u64 = self.files.iter().map(|f| f.1.len() as u64).sum();
+        header_u16("blocks", raw_len.div_ceil(CAB_BLOCK_SIZE as u64))?;
+        let file_count = header_u16("files", self.files.len() as u64)?;
         let mut raw_stream: Vec<u8> = Vec::new();
         let mut file_offsets: Vec<u32> = Vec::with_capacity(self.files.len());
         for (_, data) in &self.files {
@@ -121,7 +125,9 @@ impl CabWriter {
             let dos_date: u16 = ((2026 - 1980) << 9) | (1 << 5) | 1;
             cffiles.extend_from_slice(&dos_date.to_le_bytes());
             cffiles.extend_from_slice(&0u16.to_le_bytes());
-            cffiles.extend_from_slice(&0x0020u16.to_le_bytes());
+            // Archive, and for a name that is not ASCII the mark that it is UTF-8
+            let attributes: u16 = if name.is_ascii() { 0x20 } else { 0x20 | 0x80 };
+            cffiles.extend_from_slice(&attributes.to_le_bytes());
             cffiles.extend_from_slice(name.as_bytes());
             cffiles.push(0);
         }
@@ -140,7 +146,8 @@ impl CabWriter {
 
         let coff_files: u32 = 36 + 8;
         let coff_cab_start: u32 = coff_files + (cffiles.len() as u32);
-        let total_size: u32 = coff_cab_start + (cfdata_bytes.len() as u32);
+        let total_size = u32::try_from(coff_cab_start as u64 + cfdata_bytes.len() as u64)
+            .map_err(|_| CabError::Format("the cabinet is over 4 GiB".to_string()))?;
 
         let mut out = Vec::with_capacity(total_size as usize);
         out.extend_from_slice(CAB_MAGIC);
@@ -152,7 +159,7 @@ impl CabWriter {
         out.push(3);
         out.push(1);
         out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&(self.files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&file_count.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -188,6 +195,12 @@ impl CabWriter {
         }
         seed
     }
+}
+
+/// A count as the header has it, with 16 bits.
+fn header_u16(what: &str, count: u64) -> Result<u16> {
+    u16::try_from(count)
+        .map_err(|_| CabError::Format(format!("{count} {what} are too many for a cabinet")))
 }
 
 fn mszip_block(raw: &[u8]) -> Result<Vec<u8>> {
@@ -226,5 +239,23 @@ mod tests {
         ws.add_file("b.bin", vec![1, 2, 3, 4, 5]).unwrap();
         let sbytes = ws.finish().unwrap();
         assert_eq!(&sbytes[0..4], b"MSCF");
+    }
+
+    #[test]
+    fn counts_and_names_that_do_not_fit() {
+        assert!(header_u16("blocks", 65535).is_ok());
+        let mut w = CabWriter::new(CabCompression::None);
+        for i in 0..65536 {
+            w.add_file(&format!("{i}"), Vec::new()).unwrap();
+        }
+        assert!(w.finish().is_err());
+        let mut w = CabWriter::new(CabCompression::None);
+        assert!(w.add_file(&"n".repeat(256), Vec::new()).is_err());
+        w.add_file("a", Vec::new()).unwrap();
+        w.add_file("\u{e9}", Vec::new()).unwrap();
+        let bytes = w.finish().unwrap();
+        // The attributes of the two files
+        assert_eq!(bytes[44 + 14], 0x20);
+        assert_eq!(bytes[44 + 18 + 14], 0xa0);
     }
 }
