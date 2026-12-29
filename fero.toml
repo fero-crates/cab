@@ -1,6 +1,6 @@
 [package]
 name = "cab"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pure-Fero Microsoft Cabinet (CAB) archive writer supporting Store and MSZIP compression"
 license = "MIT"
 repository = "https://github.com/fero-crates/cab"
@@ -9,5 +9,5 @@ categories = ["compression", "encoding"]
 keywords = ["cab", "cabinet", "mszip", "msi", "windows"]
 
 [dependencies]
-compress = { version = "0.2.2", default-features = false }
-errors = "0.1"
+compress = { version = "0.2.3", default-features = false }
+errors = "0.1.1"
